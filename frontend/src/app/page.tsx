@@ -188,7 +188,7 @@ export default function FullSaasErpApp() {
       body: JSON.stringify(payload),
     });
 
-    setWebhookLog(`Venda recebida via Webhook (${channel}) para ${targetProd.sku}! Estoque baixado automaticamente no PostgreSQL.`);
+    setWebhookLog(`Venda recebida via Webhook (${channel}) para ${targetProd.sku}! Estoque baixado automaticamente.`);
     setTimeout(() => loadProducts(tenant.id), 1200);
   }
 
@@ -200,7 +200,7 @@ export default function FullSaasErpApp() {
             ERP Omnichannel <span className="text-emerald-400">Pro AI</span>
           </h1>
           <p className="text-xs text-slate-400 text-center">
-            Sistema Multi-Tenant para Marketplaces &amp; Gestão Tributária
+            Sistema Multi-Tenant para Marketplaces e Gestão Tributária
           </p>
           <input
             type="email"
