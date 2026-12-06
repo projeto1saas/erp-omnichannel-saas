@@ -1,10 +1,15 @@
-from fastapi import FastAPI, HTTPException, BackgroundTasks
+# backend/main.py
+from fastapi import FastAPI, HTTPException, Header, BackgroundTasks, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from decimal import Decimal
-from typing import Literal, Optional
+from typing import Literal, Optional, List
+import os
+import psycopg2
+from psycopg2.extras import RealDictCursor
+import httpx
 
-app = FastAPI(title="ERP Omnichannel Pro API", version="2.0.0")
+app = FastAPI(title="ERP Omnichannel Pro SaaS API", version="3.0.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -13,6 +18,110 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+DATABASE_URL = os.getenv("DATABASE_URL")
+
+def get_db():
+    if not DATABASE_URL:
+        raise HTTPException(status_code=500, detail="DATABASE_URL não configurada no servidor.")
+    return psycopg2.connect(DATABASE_URL, cursor_factory=RealDictCursor)
+
+# ==========================================================
+# 1. ONBOARDING MULTI-TENANT (CRIAÇÃO DE EMPRESA / CNPJ)
+# ==========================================================
+
+class TenantSetup(BaseModel):
+    user_email: str
+    company_name: str
+    cnpj: str
+    origin_uf: str = "SP"
+    tax_regime: Literal["MEI", "SIMPLES_ANEXO_I", "SIMPLES_ANEXO_II", "LUCRO_PRESUMIDO", "LUCRO_REAL"] = "SIMPLES_ANEXO_I"
+
+@app.post("/api/v1/tenants/register")
+def register_tenant(data: TenantSetup):
+    conn = get_db()
+    cur = conn.cursor()
+    try:
+        clean_cnpj = "".join(filter(str.isdigit, data.cnpj))
+        cur.execute("""
+            INSERT INTO tenants (company_name, cnpj, origin_uf, tax_regime)
+            VALUES (%s, %s, %s, %s)
+            ON CONFLICT (cnpj) DO UPDATE SET company_name = EXCLUDED.company_name
+            RETURNING id, company_name, cnpj, origin_uf, tax_regime, rbt12_accumulated;
+        """, (data.company_name, clean_cnpj, data.origin_uf, data.tax_regime))
+        tenant = cur.fetchone()
+
+        # Cria canais padrão para o novo lojista
+        default_channels = [
+            ("ML_CLASSIC", 0.1200, 6.00, 19.90),
+            ("ML_PREMIUM", 0.1700, 6.00, 19.90),
+            ("SHOPEE", 0.2000, 4.00, 0.00),
+            ("AMAZON_FBA", 0.1500, 5.50, 22.00),
+            ("MAGALU", 0.1800, 5.00, 18.00),
+        ]
+        for code, comm, fee, ship in default_channels:
+            cur.execute("""
+                INSERT INTO marketplace_channels (tenant_id, channel_code, commission_rate, fixed_fee_per_item, avg_shipping_cost)
+                VALUES (%s, %s, %s, %s, %s)
+            """, (tenant["id"], code, comm, fee, ship))
+
+        conn.commit()
+        return {"status": "ok", "tenant": tenant}
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(status_code=400, detail=str(e))
+    finally:
+        cur.close()
+        conn.close()
+
+# ==========================================================
+# 2. CATÁLOGO DE PRODUTOS E ESTOQUE EM TEMPO REAL
+# ==========================================================
+
+class ProductCreate(BaseModel):
+    tenant_id: str
+    sku: str
+    ncm: str
+    title: str
+    cost_cmv: Decimal
+    stock_available: int
+    reorder_point: int = 10
+    min_net_margin: Decimal = Decimal("0.12")
+
+@app.get("/api/v1/products/{tenant_id}")
+def list_products(tenant_id: str):
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute("SELECT * FROM products WHERE tenant_id = %s ORDER BY title ASC;", (tenant_id,))
+    items = cur.fetchall()
+    cur.close()
+    conn.close()
+    return items
+
+@app.post("/api/v1/products")
+def create_product(prod: ProductCreate):
+    conn = get_db()
+    cur = conn.cursor()
+    try:
+        cur.execute("""
+            INSERT INTO products (tenant_id, sku, ncm, title, cost_cmv, stock_available, reorder_point, min_net_margin)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+            ON CONFLICT (tenant_id, sku) DO UPDATE SET
+                title = EXCLUDED.title,
+                cost_cmv = EXCLUDED.cost_cmv,
+                stock_available = EXCLUDED.stock_available
+            RETURNING *;
+        """, (prod.tenant_id, prod.sku.upper(), prod.ncm, prod.title, prod.cost_cmv, prod.stock_available, prod.reorder_point, prod.min_net_margin))
+        created = cur.fetchone()
+        conn.commit()
+        return created
+    finally:
+        cur.close()
+        conn.close()
+
+# ==========================================================
+# 3. MOTOR TRIBUTÁRIO & CALCULADORA DE PRECIFICAÇÃO (27 UFs)
+# ==========================================================
 
 SOUTH_SOUTHEAST_UFS = {"SP", "RJ", "MG", "PR", "SC", "RS"}
 
@@ -23,133 +132,118 @@ def get_interstate_icms(origin_uf: str, dest_uf: str) -> Decimal:
         return Decimal("0.07")
     return Decimal("0.12")
 
-class TaxSimulationInput(BaseModel):
+class PricingCalcInput(BaseModel):
     regime: Literal["MEI", "SIMPLES_ANEXO_I", "SIMPLES_ANEXO_II", "LUCRO_PRESUMIDO", "LUCRO_REAL"]
     origin_uf: str
     dest_uf: str
-    selling_price: Decimal
     cost_cmv: Decimal
     channel_commission_rate: Decimal
     channel_fixed_fee: Decimal
     shipping_cost: Decimal
-    internal_dest_icms: Decimal
-    fcp_rate: Decimal = Decimal("0.00")
+    desired_net_margin: Decimal # Ex: 0.20 para 20%
     simples_rate: Decimal = Decimal("0.073")
-    rbt12_accumulated: Decimal = Decimal("0.00")
 
-@app.get("/")
-def health_check():
-    return {"status": "online", "service": "ERP Omnichannel Pro API"}
+@app.post("/api/v1/pricing/reverse-calculate")
+def reverse_pricing_calculator(data: PricingCalcInput):
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute("SELECT internal_icms_rate, fcp_rate FROM difal_matrix WHERE dest_uf = %s;", (data.dest_uf,))
+    uf_row = cur.fetchone()
+    cur.close()
+    conn.close()
 
-@app.post("/api/v1/tax-engine/calculate")
-def calculate_unit_economics(data: TaxSimulationInput):
-    price = data.selling_price
-    if price <= 0:
-        raise HTTPException(status_code=400, detail="Preço de venda deve ser maior que zero.")
+    internal_icms = Decimal(str(uf_row["internal_icms_rate"])) if uf_row else Decimal("0.18")
+    fcp_rate = Decimal(str(uf_row["fcp_rate"])) if uf_row else Decimal("0.00")
+    inter_icms = get_interstate_icms(data.origin_uf, data.dest_uf)
 
-    commission = price * data.channel_commission_rate
-    marketplace_total = commission + data.channel_fixed_fee + data.shipping_cost
+    # Alíquota variável efetiva sobre o preço de venda
+    tax_rate = Decimal("0.00")
+    difal_rate = Decimal("0.00")
 
-    tax_federal_state = Decimal("0.00")
-    tax_credits = Decimal("0.00")
-    mei_alert: Optional[str] = None
-
-    if data.regime == "MEI":
-        tax_federal_state = Decimal("0.00")
-        if data.rbt12_accumulated + price > Decimal("81000.00"):
-            mei_alert = "ALERTA CRÍTICO: Ultrapassa o teto anual do MEI (R$ 81.000,00)."
-        elif data.rbt12_accumulated + price > Decimal("64800.00"):
-            mei_alert = "ATENÇÃO: Faturamento acima de 80% do teto MEI."
-    elif data.regime in ("SIMPLES_ANEXO_I", "SIMPLES_ANEXO_II"):
-        tax_federal_state = price * data.simples_rate
-    elif data.regime == "LUCRO_PRESUMIDO":
-        inter_icms = get_interstate_icms(data.origin_uf, data.dest_uf)
-        icms_debit = price * (data.internal_dest_icms if data.origin_uf == data.dest_uf else inter_icms)
-        federal_presumido = price * Decimal("0.0593")
-        tax_federal_state = federal_presumido + icms_debit
-    elif data.regime == "LUCRO_REAL":
-        inter_icms = get_interstate_icms(data.origin_uf, data.dest_uf)
-        icms_debit = price * (data.internal_dest_icms if data.origin_uf == data.dest_uf else inter_icms)
-        icms_credit = data.cost_cmv * Decimal("0.12")
-        pis_cofins_debit = price * Decimal("0.0925")
-        pis_cofins_credit = data.cost_cmv * Decimal("0.0925")
-        tax_credits = icms_credit + pis_cofins_credit
-        tax_federal_state = max(Decimal("0.00"), (icms_debit + pis_cofins_debit) - tax_credits)
-
-    difal_amount = Decimal("0.00")
     if data.regime != "MEI" and data.origin_uf != data.dest_uf:
-        inter_rate = get_interstate_icms(data.origin_uf, data.dest_uf)
-        difal_rate = max(Decimal("0.00"), (data.internal_dest_icms + data.fcp_rate) - inter_rate)
-        difal_amount = price * difal_rate
+        difal_rate = max(Decimal("0.00"), (internal_icms + fcp_rate) - inter_icms)
 
-    net_profit = price - data.cost_cmv - marketplace_total - tax_federal_state - difal_amount
+    if data.regime in ("SIMPLES_ANEXO_I", "SIMPLES_ANEXO_II"):
+        tax_rate = data.simples_rate
+    elif data.regime == "LUCRO_PRESUMIDO":
+        icms_rate = internal_icms if data.origin_uf == data.dest_uf else inter_icms
+        tax_rate = Decimal("0.0593") + icms_rate
+    elif data.regime == "LUCRO_REAL":
+        icms_rate = internal_icms if data.origin_uf == data.dest_uf else inter_icms
+        tax_rate = Decimal("0.0925") + icms_rate
 
-    if data.regime == "LUCRO_REAL" and net_profit > 0:
-        irpj_csll = net_profit * Decimal("0.24")
-        tax_federal_state += irpj_csll
-        net_profit -= irpj_csll
+    # Markup Divisor Real: Preço = (CMV + TaxaFixa + Frete) / (1 - (Comissão + Imposto + DIFAL + MargemDesejada))
+    denominator = Decimal("1.00") - (data.channel_commission_rate + tax_rate + difal_rate + data.desired_net_margin)
+    if denominator <= Decimal("0.05"):
+        raise HTTPException(status_code=400, detail="Combinação de taxas, DIFAL e margem inviável (denominador <= 5%).")
 
-    net_margin = (net_profit / price) * Decimal("100")
+    fixed_costs = data.cost_cmv + data.channel_fixed_fee + data.shipping_cost
+    ideal_price = fixed_costs / denominator
+
+    # Preço Piso (margem mínima de 5% para o Agente IA Repricer)
+    floor_denom = Decimal("1.00") - (data.channel_commission_rate + tax_rate + difal_rate + Decimal("0.05"))
+    floor_price = fixed_costs / max(Decimal("0.05"), floor_denom)
 
     return {
-        "regime": data.regime,
-        "gross_price": round(price, 2),
-        "marketplace_costs": round(marketplace_total, 2),
-        "taxes_total": round(tax_federal_state, 2),
-        "difal_total": round(difal_amount, 2),
-        "tax_credits_applied": round(tax_credits, 2),
-        "net_profit": round(net_profit, 2),
-        "net_margin_percent": round(net_margin, 2),
-        "mei_status_alert": mei_alert
+        "ideal_selling_price": round(ideal_price, 2),
+        "floor_price_ai": round(floor_price, 2),
+        "difal_percent": round(difal_rate * 100, 2),
+        "tax_percent": round(tax_rate * 100, 2),
+        "estimated_net_profit": round(ideal_price * data.desired_net_margin, 2)
     }
 
-class OrderWebhookPayload(BaseModel):
-    tenant_id: str
-    channel: str
-    external_order_id: str
-    sku: str
-    quantity: int
-    status: Literal["PAID", "INVOICED", "CANCELED"]
+# ==========================================================
+# 4. CONECTORES OFICIAIS OAUTH2 & WEBHOOKS (MERCADO LIVRE & SHOPEE)
+# ==========================================================
 
-async def sync_stock_to_all_marketplaces(tenant_id: str, sku: str, new_stock: int):
-    print(f"[SYNC-BOT] SKU {sku} atualizado para {new_stock} un. em TODOS os canais do tenant {tenant_id}.")
+ML_APP_ID = os.getenv("ML_APP_ID", "SEU_APP_ID_MERCADO_LIVRE")
+ML_CLIENT_SECRET = os.getenv("ML_CLIENT_SECRET", "SEU_SECRET_ML")
+ML_REDIRECT_URI = os.getenv("ML_REDIRECT_URI", "https://onrender.com")
 
-@app.post("/api/v1/webhooks/orders")
-async def receive_marketplace_order(payload: OrderWebhookPayload, background_tasks: BackgroundTasks):
-    simulated_current_stock = 45
-    if payload.status in ("PAID", "INVOICED"):
-        if simulated_current_stock < payload.quantity:
-            raise HTTPException(status_code=409, detail="Ruptura de estoque detectada.")
-        new_stock = simulated_current_stock - payload.quantity
-        background_tasks.add_task(sync_stock_to_all_marketplaces, payload.tenant_id, payload.sku, new_stock)
-        return {
-            "event": "STOCK_DEDUCTED_AND_SYNCED",
-            "sku": payload.sku,
-            "previous_stock": simulated_current_stock,
-            "new_stock": new_stock,
-            "nfe_queue": "DISPATCHED"
-        }
-    return {"event": "IGNORED_STATUS", "status": payload.status}
+@app.get("/api/v1/oauth/mercadolivre/connect/{tenant_id}")
+def connect_mercadolivre(tenant_id: str):
+    auth_url = (
+        f"https://mercadolivre.com.br"
+        f"&client_id={ML_APP_ID}&redirect_uri={ML_REDIRECT_URI}&state={tenant_id}"
+    )
+    return {"authorization_url": auth_url}
 
-class RepricerRequest(BaseModel):
-    sku: str
-    current_price: Decimal
-    floor_price: Decimal
-    competitor_price: Decimal
-    competitor_is_full: bool
+@app.get("/api/v1/oauth/mercadolivre/callback")
+async def mercadolivre_callback(code: str, state: str):
+    # Troca o code temporário pelo access_token e refresh_token permanentes do lojista
+    async with httpx.AsyncClient() as client:
+        resp = await client.post("https://mercadolibre.com", data={
+            "grant_type": "authorization_code",
+            "client_id": ML_APP_ID,
+            "client_secret": ML_CLIENT_SECRET,
+            "code": code,
+            "redirect_uri": ML_REDIRECT_URI,
+        })
+        tokens = resp.json()
 
-@app.post("/api/v1/ai/repricer-decision")
-def ai_repricer_agent(req: RepricerRequest):
-    target_price = req.competitor_price - Decimal("0.50")
-    if target_price >= req.floor_price:
-        return {
-            "action": "AUTO_UPDATE_PRICE",
-            "new_price": round(target_price, 2),
-            "reason": f"Preço ajustado para ganhar a BuyBox mantendo margem acima do piso (R$ {req.floor_price})."
-        }
-    return {
-        "action": "HOLD_PRICE_AND_CREATE_KIT",
-        "new_price": round(req.current_price, 2),
-        "reason": f"Concorrente abaixo do piso tributário (R$ {req.floor_price}). Guerra de preços bloqueada.",
-        "ai_recommendation": f"Criar anúncio Kit com 2 unidades de {req.sku} para diluir frete e taxa fixa."
-    }
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute("""
+        UPDATE marketplace_channels
+        SET api_credentials = %s::jsonb
+        WHERE tenant_id = %s AND channel_code LIKE 'ML_%%';
+    """, (resp.text, state))
+    conn.commit()
+    cur.close()
+    conn.close()
+    return {"status": "Mercado Livre conectado com sucesso!", "tenant_id": state, "ml_response": tokens}
+
+async def process_automatic_stock_deduction(tenant_id: str, sku: str, qty: int, external_order_id: str, channel_code: str, dest_uf: str, gross_amount: Decimal):
+    conn = get_db()
+    cur = conn.cursor()
+    try:
+        # 1. Trava linha do produto no PostgreSQL (FOR UPDATE) para evitar venda duplicada
+        cur.execute("SELECT id, cost_cmv, stock_available FROM products WHERE tenant_id = %s AND sku = %s FOR UPDATE;", (tenant_id, sku))
+        product = cur.fetchone()
+        if not product:
+            return
+
+        new_stock = max(0, product["stock_available"] - qty)
+        cur.execute("UPDATE products SET stock_available = %s WHERE id = %s;", (new_stock, product["id"]))
+
+        # 2. Registra o pedido no banco para alimentar o DRE e Teto MEI automaticamente
